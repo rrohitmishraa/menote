@@ -8,6 +8,7 @@ public struct Note: Codable, Identifiable, Equatable {
     public var tags: [String]
     public var isPinned: Bool
     public var isArchived: Bool
+    public var cardColor: String?
     public var createdAt: Date
     public var modifiedAt: Date
 
@@ -19,6 +20,7 @@ public struct Note: Codable, Identifiable, Equatable {
         tags: [String] = [],
         isPinned: Bool = false,
         isArchived: Bool = false,
+        cardColor: String? = nil,
         createdAt: Date = Date(),
         modifiedAt: Date = Date()
     ) {
@@ -29,6 +31,7 @@ public struct Note: Codable, Identifiable, Equatable {
         self.tags = tags
         self.isPinned = isPinned
         self.isArchived = isArchived
+        self.cardColor = cardColor
         self.createdAt = createdAt
         self.modifiedAt = modifiedAt
     }

@@ -51,11 +51,6 @@ public final class NoteStore {
     // MARK: - Loading
 
     public func loadFromDisk() {
-        if let markdownPersistence, let fileURL = (try? fileLocationManager?.getSavedFileLocation()) ?? nil {
-            loadFromMarkdown(markdownPersistence, fileURL: fileURL)
-            return
-        }
-
         var loadedNotes: [Note] = []
         var hadError = false
         queue.sync {
@@ -67,25 +62,83 @@ public final class NoteStore {
                 hadError = true
             }
         }
-        loadHadError = hadError
-        notes = sortForDisplay(loadedNotes)
-        if hadError {
-            saveStatus = .failed("Could not read notes.json — data NOT overwritten.")
+
+        let menoteURL = (try? fileLocationManager?.getSavedFileLocation()) ?? nil
+        let menoteCards: [Note] = {
+            guard let markdownPersistence, let menoteURL else { return [] }
+            return (try? markdownPersistence.loadCards(from: menoteURL)) ?? []
+        }()
+        let menoteIsEnvelope: Bool = {
+            guard let menoteURL,
+                  let data = try? Data(contentsOf: menoteURL),
+                  let text = String(data: data, encoding: .utf8) else { return false }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.hasPrefix("{") || trimmed.hasPrefix("[")
+        }()
+
+        let chosen: [Note]
+        if menoteIsEnvelope, !menoteCards.isEmpty {
+            chosen = menoteCards
+        } else if !loadedNotes.isEmpty {
+            chosen = loadedNotes
+        } else if !menoteCards.isEmpty {
+            chosen = menoteCards
+        } else if menoteIsEnvelope {
+            chosen = []
         } else {
-            saveStatus = .idle
+            // markdown configured but unreadable/empty handled below
+            chosen = []
         }
+
+        if !chosen.isEmpty {
+            loadHadError = hadError && !menoteIsEnvelope && loadedNotes.isEmpty
+            notes = sortForDisplay(chosen)
+            if currentNoteID == nil || !notes.contains(where: { $0.id == currentNoteID }) {
+                currentNoteID = notes.first(where: { !$0.isArchived })?.id ?? notes.first?.id
+            }
+            draftText = ""
+            saveStatus = loadHadError ? .failed("Could not read notes.json — data NOT overwritten.") : .idle
+            // Migrate to envelope .menote format / keep stores in sync.
+            scheduleSave()
+            notesChanged?()
+            currentNoteChanged?()
+            statusChanged?()
+            return
+        }
+
+        // If a markdown file exists but couldn't be parsed as cards and wasn't an envelope, try legacy path.
+        if let markdownPersistence, let menoteURL, !menoteIsEnvelope {
+            loadFromMarkdown(markdownPersistence, fileURL: menoteURL)
+            return
+        }
+
+        loadHadError = hadError && loadedNotes.isEmpty
+        let colors = ["yellow", "green", "blue", "pink", "purple"]
+        notes = [Note(cardColor: colors.randomElement())]
+        currentNoteID = notes.first?.id
+        draftText = ""
+        saveStatus = loadHadError ? .failed("Could not read notes.json — data NOT overwritten.") : .idle
         notesChanged?()
+        currentNoteChanged?()
         statusChanged?()
     }
 
     private func loadFromMarkdown(_ markdownPersistence: MarkdownPersistence, fileURL: URL) {
         do {
             let note = try markdownPersistence.loadNote(from: fileURL)
-            notes = note.map { [$0] } ?? []
-            currentNoteID = note?.id
+            if let note {
+                notes = [note]
+                currentNoteID = note.id
+            } else {
+                let colors = ["yellow", "green", "blue", "pink", "purple"]
+                let fresh = Note(cardColor: colors.randomElement())
+                notes = [fresh]
+                currentNoteID = fresh.id
+            }
             draftText = ""
             loadHadError = false
             saveStatus = .idle
+            scheduleSave()
         } catch {
             // Never replace an unreadable document with an empty one.
             loadHadError = true
@@ -145,13 +198,23 @@ public final class NoteStore {
 
         Logger.shared.log("[DEBUG] NoteStore.openFile: saved active file URL = \(activeFileURL?.path ?? "nil")")
 
+        let openedNote: Note
         do {
-            let note = try markdownPersistence.loadNote(from: url)
-            notes = note.map { [$0] } ?? []
-            currentNoteID = note?.id
+            let loaded = try markdownPersistence.loadCards(from: url)
+            if loaded.isEmpty {
+                let fresh = Note(cardColor: ["yellow","green","blue","pink","purple"].randomElement())
+                notes = [fresh]
+                currentNoteID = fresh.id
+                openedNote = fresh
+            } else {
+                notes = sortForDisplay(loaded)
+                currentNoteID = notes.first(where: { !$0.isArchived })?.id ?? notes.first?.id
+                openedNote = notes.first(where: { $0.id == currentNoteID }) ?? notes[0]
+            }
             draftText = ""
             loadHadError = false
             saveStatus = .idle
+            scheduleSave()
         } catch {
             loadHadError = true
             saveStatus = .failed("Could not read file: \(error.localizedDescription)")
@@ -164,10 +227,6 @@ public final class NoteStore {
         notesChanged?()
         currentNoteChanged?()
         statusChanged?()
-
-        guard let openedNote = currentNote else {
-            throw OpenFileError.loadFailed("File was empty.")
-        }
         return openedNote
     }
 
@@ -176,12 +235,156 @@ public final class NoteStore {
     private func sortForDisplay(_ input: [Note]) -> [Note] {
         input.sorted { a, b in
             if a.isPinned != b.isPinned { return a.isPinned }
-            return a.modifiedAt > b.modifiedAt
+            if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
+            return a.id.uuidString < b.id.uuidString
         }
     }
 
     public var activeNotes: [Note] {
         notes.filter { !$0.isArchived }
+    }
+
+    public var cards: [Note] {
+        notes.filter { !$0.isArchived }.sorted { a, b in
+            if a.createdAt != b.createdAt { return a.createdAt < b.createdAt }
+            return a.id.uuidString < b.id.uuidString
+        }
+    }
+
+    @discardableResult
+    public func addCard(after id: UUID? = nil, selectIt: Bool = true) -> Note {
+        let ordered = cards
+        let createdAt: Date
+        if let id, let idx = ordered.firstIndex(where: { $0.id == id }) {
+            let lower = ordered[idx].createdAt
+            if idx + 1 < ordered.count {
+                let upper = ordered[idx + 1].createdAt
+                let interval = upper.timeIntervalSince(lower)
+                if interval > 0.002 {
+                    createdAt = lower.addingTimeInterval(interval / 2)
+                } else {
+                    createdAt = lower.addingTimeInterval(0.001)
+                }
+            } else {
+                createdAt = lower.addingTimeInterval(1)
+            }
+        } else {
+            createdAt = (ordered.last?.createdAt.addingTimeInterval(1)) ?? Date()
+        }
+
+        let colors = ["yellow", "green", "blue", "pink", "purple"]
+        let randomColor = colors.randomElement()
+        let note = Note(cardColor: randomColor, createdAt: createdAt, modifiedAt: createdAt)
+        notes.append(note)
+        notes = sortForDisplay(notes)
+        if selectIt {
+            currentNoteID = note.id
+            draftText = ""
+        }
+        scheduleSave()
+        notesChanged?()
+        if selectIt { currentNoteChanged?() }
+        return note
+    }
+
+    @discardableResult
+    public func addCardAtTop(selectIt: Bool = true) -> Note {
+        let ordered = cards
+        let createdAt: Date
+        if let first = ordered.first {
+            createdAt = first.createdAt.addingTimeInterval(-1)
+        } else {
+            createdAt = Date()
+        }
+        let colors = ["yellow", "green", "blue", "pink", "purple"]
+        let randomColor = colors.randomElement()
+        let note = Note(cardColor: randomColor, createdAt: createdAt, modifiedAt: createdAt)
+        notes.append(note)
+        notes = sortForDisplay(notes)
+        if selectIt {
+            currentNoteID = note.id
+            draftText = ""
+        }
+        scheduleSave()
+        notesChanged?()
+        if selectIt { currentNoteChanged?() }
+        return note
+    }
+
+    public func moveCard(_ id: UUID, direction: Int) {
+        // direction: -1 = up, +1 = down
+        let ordered = cards
+        guard let idx = ordered.firstIndex(where: { $0.id == id }) else { return }
+        let target = idx + direction
+        guard target >= 0, target < ordered.count else { return }
+        var a = ordered[idx]
+        var b = ordered[target]
+
+        // Swap createdAt to preserve ordering model.
+        let tmp = a.createdAt
+        a.createdAt = b.createdAt
+        b.createdAt = tmp
+
+        // If timestamps collide (rare), nudge.
+        if a.createdAt == b.createdAt {
+            if direction < 0 {
+                a.createdAt = b.createdAt.addingTimeInterval(-0.001)
+            } else {
+                a.createdAt = b.createdAt.addingTimeInterval(0.001)
+            }
+        }
+
+        if let ai = notes.firstIndex(where: { $0.id == a.id }) { notes[ai] = a }
+        if let bi = notes.firstIndex(where: { $0.id == b.id }) { notes[bi] = b }
+
+        // Ensure uniqueness/stability across full list
+        var seen = Set<TimeInterval>()
+        var adjusted = false
+        let sorted = cards
+        for n in sorted {
+            var t = n.createdAt.timeIntervalSinceReferenceDate
+            while seen.contains(t) {
+                t += 0.001
+                adjusted = true
+            }
+            seen.insert(t)
+            if adjusted, let ni = notes.firstIndex(where: { $0.id == n.id }) {
+                notes[ni].createdAt = Date(timeIntervalSinceReferenceDate: t)
+            }
+            adjusted = false
+        }
+
+        notes = sortForDisplay(notes)
+        scheduleSave()
+        notesChanged?()
+    }
+
+    public func updateCardText(id: UUID, text: String, richText: Data? = nil) {
+        guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
+        notes[index].plainText = text
+        notes[index].richText = richText
+        notes[index].modifiedAt = Date()
+        // Do not resort by modifiedAt; cards are ordered by createdAt.
+        scheduleSave()
+        notesChanged?()
+    }
+
+    public func setCardColor(id: UUID, color: String?) {
+        guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
+        notes[index].cardColor = color
+        notes[index].modifiedAt = Date()
+        scheduleSave()
+        notesChanged?()
+    }
+
+    public func setCardTitle(id: UUID, title: String) {
+        guard let index = notes.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(25)).uppercased()
+        if notes[index].title == trimmed { return }
+        notes[index].title = trimmed
+        notes[index].modifiedAt = Date()
+        scheduleSave()
+        notesChanged?()
     }
 
     public var archivedNotes: [Note] {
@@ -316,7 +519,7 @@ public final class NoteStore {
         guard let markdownPersistence else {
             throw CopyError.persistenceUnavailable
         }
-        try markdownPersistence.saveNote(currentNote, draftText: draftText, to: url)
+        try markdownPersistence.saveCards(notes, to: url)
     }
 
     public enum CopyError: LocalizedError {
@@ -336,7 +539,16 @@ public final class NoteStore {
         pendingAutosave?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.flushSync() }
         pendingAutosave = work
-        queue.asyncAfter(deadline: .now() + 0.4, execute: work)
+        let totalChars = notes.reduce(0) { $0 + $1.plainText.utf16.count }
+        let delay: TimeInterval
+        if totalChars > 1_000_000 {
+            delay = 8.0
+        } else if totalChars > 200_000 {
+            delay = 3.0
+        } else {
+            delay = 0.4
+        }
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     public func flushSync() {
@@ -345,29 +557,37 @@ public final class NoteStore {
 
         guard !loadHadError else { return }
 
-        if let markdownPersistence,
-           let fileURL = (try? fileLocationManager?.getSavedFileLocation()) ?? nil {
-            setStatus(.saving)
-            do {
-                try markdownPersistence.saveNote(currentNote, draftText: draftText, to: fileURL)
-                setStatus(.saved(Date()))
-            } catch {
-                setStatus(.failed(error.localizedDescription))
-            }
-            return
-        }
+        let availability = storageManager.checkAvailability()
+        setStatus(.saving)
 
-        switch storageManager.checkAvailability() {
+        var jsonError: Error?
+        switch availability {
         case .available:
-            setStatus(.saving)
             do {
                 try persistence.saveNotes(notes)
-                setStatus(.saved(Date()))
             } catch {
-                setStatus(.failed(error.localizedDescription))
+                jsonError = error
             }
         case .unavailable(let reason):
-            setStatus(.failed(reason))
+            jsonError = NSError(domain: "MenoteStorage", code: 1, userInfo: [NSLocalizedDescriptionKey: reason])
+        }
+
+        var markdownError: Error?
+        if let markdownPersistence,
+           let fileURL = (try? fileLocationManager?.getSavedFileLocation()) ?? nil {
+            do {
+                try markdownPersistence.saveCards(notes, to: fileURL)
+            } catch {
+                markdownError = error
+            }
+        }
+
+        if let jsonError {
+            setStatus(.failed(jsonError.localizedDescription))
+        } else if let markdownError {
+            setStatus(.failed(markdownError.localizedDescription))
+        } else {
+            setStatus(.saved(Date()))
         }
     }
 

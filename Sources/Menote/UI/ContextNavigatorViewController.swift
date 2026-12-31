@@ -1,23 +1,25 @@
 import AppKit
 
 struct ContextItem {
+    let id: UUID
     let title: String
-    let charIndex: Int
 }
 
 final class ContextNavigatorViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
-    private var contexts: [ContextItem] = []
+    private var items: [ContextItem] = []
     private var scrollView: NSScrollView!
     private var tableView: NSTableView!
     private var emptyLabel: NSTextField!
 
-    var onScrollToContext: ((Int) -> Void)?
+    var onSelectCard: ((UUID) -> Void)?
+    var onNewCard: (() -> Void)?
+    var onNewCardAtTop: (() -> Void)?
 
     override func loadView() {
         let content = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 300))
         content.wantsLayer = true
 
-        emptyLabel = NSTextField(wrappingLabelWithString: "No contexts yet\n\nYou can add one by starting a line with ###")
+        emptyLabel = NSTextField(wrappingLabelWithString: "No cards yet")
         emptyLabel.font = .systemFont(ofSize: 12)
         emptyLabel.textColor = .tertiaryLabelColor
         emptyLabel.alignment = .center
@@ -47,6 +49,29 @@ final class ContextNavigatorViewController: NSViewController, NSTableViewDataSou
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(scrollView)
 
+        let newCardTopButton = PointerCursorButton(title: "+ New Card (Top)", target: self, action: #selector(newCardTopClicked))
+        newCardTopButton.isBordered = false
+        newCardTopButton.controlSize = .small
+        newCardTopButton.font = .systemFont(ofSize: 12, weight: .medium)
+        newCardTopButton.contentTintColor = .controlAccentColor
+        newCardTopButton.translatesAutoresizingMaskIntoConstraints = false
+        newCardTopButton.toolTip = "Create a new card at the top"
+
+        let newCardButton = PointerCursorButton(title: "+ New Card", target: self, action: #selector(newCardClicked))
+        newCardButton.isBordered = false
+        newCardButton.controlSize = .small
+        newCardButton.font = .systemFont(ofSize: 12, weight: .medium)
+        newCardButton.contentTintColor = .controlAccentColor
+        newCardButton.translatesAutoresizingMaskIntoConstraints = false
+        newCardButton.toolTip = "Create a new card at the bottom"
+
+        let buttons = NSStackView(views: [newCardTopButton, newCardButton])
+        buttons.orientation = .vertical
+        buttons.alignment = .leading
+        buttons.spacing = 2
+        buttons.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(buttons)
+
         NSLayoutConstraint.activate([
             emptyLabel.centerXAnchor.constraint(equalTo: content.centerXAnchor),
             emptyLabel.centerYAnchor.constraint(equalTo: content.centerYAnchor),
@@ -56,7 +81,10 @@ final class ContextNavigatorViewController: NSViewController, NSTableViewDataSou
             scrollView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             scrollView.topAnchor.constraint(equalTo: content.topAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: buttons.topAnchor, constant: -4),
+
+            buttons.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            buttons.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
         ])
 
         view = content
@@ -71,34 +99,21 @@ final class ContextNavigatorViewController: NSViewController, NSTableViewDataSou
         return popover
     }
 
-    func updateContexts(from text: String) {
-        contexts = Self.parseContexts(from: text)
-        let hasContexts = !contexts.isEmpty
-        emptyLabel.isHidden = hasContexts
-        scrollView.isHidden = !hasContexts
+    func updateCards(_ cards: [(id: UUID, title: String)]) {
+        items = cards.map { ContextItem(id: $0.id, title: $0.title) }
+        guard isViewLoaded else { return }
+        let hasItems = !items.isEmpty
+        emptyLabel.isHidden = hasItems
+        scrollView.isHidden = !hasItems
         tableView.reloadData()
     }
 
-    static func parseContexts(from text: String) -> [ContextItem] {
-        var results: [ContextItem] = []
-        var charOffset = 0
-        let lines = text.components(separatedBy: "\n")
-        for line in lines {
-            if line.hasPrefix("### ") {
-                let title = String(line.dropFirst(4))
-                results.append(ContextItem(title: title, charIndex: charOffset))
-            }
-            charOffset += line.utf16.count + 1
-        }
-        return results
-    }
-
     func numberOfRows(in tableView: NSTableView) -> Int {
-        contexts.count
+        items.count
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard row < contexts.count else { return nil }
+        guard row < items.count else { return nil }
         let id = NSUserInterfaceItemIdentifier("ContextCell")
         let cell = tableView.makeView(withIdentifier: id, owner: nil) as? NSTableCellView
             ?? NSTableCellView()
@@ -117,35 +132,76 @@ final class ContextNavigatorViewController: NSViewController, NSTableViewDataSou
             ])
         }
         cell.identifier = id
-        cell.textField?.stringValue = contexts[row].title
+        cell.textField?.stringValue = items[row].title
+        cell.toolTip = "Jump to \(items[row].title)"
+        cell.textField?.toolTip = "Jump to \(items[row].title)"
         return cell
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        HoverContextRowView()
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         let row = tableView.selectedRow
-        guard row >= 0, row < contexts.count else { return }
-        let charIndex = contexts[row].charIndex
-        onScrollToContext?(charIndex)
+        guard row >= 0, row < items.count else { return }
+        let cardID = items[row].id
+        onSelectCard?(cardID)
         DispatchQueue.main.async { [weak self] in
             self?.tableView.deselectRow(row)
         }
     }
 
-    func scrollToContext(at charIndex: Int, in textView: NSTextView) {
-        let textLength = textView.string.utf16.count
-        guard charIndex >= 0, charIndex <= textLength else { return }
-        let anchorRange = NSRange(location: charIndex, length: charIndex < textLength ? 1 : 0)
-        textView.setSelectedRange(NSRange(location: charIndex, length: 0))
-        textView.scrollRangeToVisible(NSRange(location: charIndex, length: 0))
+    @objc private func newCardClicked() {
+        onNewCard?()
+    }
 
-        guard let layoutManager = textView.layoutManager else { return }
-        let glyphRange = layoutManager.glyphRange(forCharacterRange: anchorRange, actualCharacterRange: nil)
-        guard glyphRange.location < layoutManager.numberOfGlyphs else { return }
-        let lineFragmentRect = layoutManager.lineFragmentRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
-        let inset = textView.textContainerInset.height
-        let targetY = lineFragmentRect.origin.y + inset - 60
+    @objc private func newCardTopClicked() {
+        onNewCardAtTop?()
+    }
+}
 
-        textView.enclosingScrollView?.contentView.animator().setBoundsOrigin(NSPoint(x: 0, y: max(0, targetY)))
-        textView.setSelectedRange(NSRange(location: charIndex, length: 0))
+final class HoverContextRowView: NSTableRowView {
+    private var trackingArea: NSTrackingArea?
+    private var hovered = false
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea { removeTrackingArea(existing) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect, .cursorUpdate], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        hovered = true
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.12
+            self.animator().alphaValue = 0.75
+        }
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.10).cgColor
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        hovered = false
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.12
+            self.animator().alphaValue = 1.0
+        }
+        layer?.backgroundColor = NSColor.clear.cgColor
+        needsDisplay = true
+    }
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        // Keep selection subtle; click navigates immediately.
     }
 }

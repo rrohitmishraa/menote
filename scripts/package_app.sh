@@ -7,7 +7,7 @@ CONFIG="${1:-release}"
 APP="$ROOT/build/Menote.app"
 
 # Accept VERSION and BUILD_NUMBER from environment (set by build_pkg.sh)
-VERSION="${VERSION:-3.0.0}"
+VERSION="${VERSION:-3.1.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
 
 cd "$ROOT"
@@ -21,6 +21,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$BIN/menote" "$APP/Contents/MacOS/Menote"
 cp "$ROOT/logo.png" "$APP/Contents/Resources/logo.png"
+if [[ -d "$ROOT/Resources/icons/png" ]]; then
+    mkdir -p "$APP/Contents/Resources/icons"
+    cp "$ROOT/Resources/icons/png/"*.png "$APP/Contents/Resources/icons/" 2>/dev/null || true
+fi
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

@@ -65,6 +65,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editMenu.addItem(withTitle: "Find Next", action: #selector(ScratchpadViewController.findNext), keyEquivalent: "g")
         editMenu.addItem(withTitle: "Find Previous", action: #selector(ScratchpadViewController.findPrevious), keyEquivalent: "G")
 
+        // View menu
+        let viewMenuItem = NSMenuItem()
+        mainMenu.addItem(viewMenuItem)
+        let viewMenu = NSMenu(title: "View")
+        viewMenuItem.submenu = viewMenu
+        viewMenu.addItem(withTitle: "Actual Size", action: #selector(ScratchpadViewController.zoomActualSize), keyEquivalent: "0")
+        viewMenu.addItem(withTitle: "Zoom In", action: #selector(ScratchpadViewController.zoomIn), keyEquivalent: "+")
+        viewMenu.addItem(withTitle: "Zoom Out", action: #selector(ScratchpadViewController.zoomOut), keyEquivalent: "-")
+
         NSApp.mainMenu = mainMenu
     }
 

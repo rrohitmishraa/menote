@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="3.0.0"
+VERSION="3.1.0"
 IDENTIFIER="app.menote.menote"
 APP_NAME="Menote"
 APP_PATH="$ROOT/build/$APP_NAME.app"

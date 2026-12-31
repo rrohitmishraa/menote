@@ -96,6 +96,12 @@ final class AppCoordinator: MenuBarManagerDelegate {
         scratchpadVC = vc
         menuBarManager.delegate = self
         menuBarManager.setup(with: vc)
+        menuBarManager.cardListProvider = { [weak vc] in
+            vc?.cardMenuItems() ?? []
+        }
+        menuBarManager.onSelectCard = { [weak vc] id in
+            vc?.selectCardFromMenu(id)
+        }
 
         let avail = storageManager.checkAvailability()
         if case .unavailable = avail {
